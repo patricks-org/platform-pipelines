@@ -219,6 +219,32 @@ jobs:
           echo "::error title=Maven download failed::./mvnw could not download Maven from Maven Central or $MAVEN_CENTRAL_MIRROR after 3 attempts. Check the distributionUrl in .mvn/wrapper/maven-wrapper.properties and https://status.maven.org."
           exit 1
 
+      # Maven Central also rate-limits dependency downloads from runner IPs (HTTP 429). Resolve
+      # dependencies and plugins up front; if Central refused a transfer, retry through a
+      # global settings file that mirrors `central` (same id, so the cache stays valid) and
+      # export it via MAVEN_ARGS for the rest of the job. Later steps may still fetch a few
+      # runtime-only artifacts (Spotless formatters, Surefire providers): they follow the
+      # same choice, with Maven's own retries.
+      - name: Resolve dependencies (Central, then mirror)
+        run: |
+          set +e
+          ./mvnw -B -ntp dependency:resolve dependency:resolve-plugins 2>&1 | tee "$RUNNER_TEMP/resolve.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          (( rc == 0 )) && exit 0
+          if ! grep -q 'from/to central (https://repo.maven.apache.org' "$RUNNER_TEMP/resolve.log"; then
+            echo "::error title=Dependency resolution failed::Not a Maven Central refusal; see the error above (a typo in pom.xml, or a missing artifact)."
+            exit "$rc"
+          fi
+          refusal="$(grep -o 'status code: [0-9]*' "$RUNNER_TEMP/resolve.log" | head -1 || true)"
+          echo "::warning title=Maven Central refused a dependency download::${refusal:-no HTTP status}. Retrying through $MAVEN_CENTRAL_MIRROR for the rest of this job."
+          settings="$RUNNER_TEMP/maven-mirror-settings.xml"
+          printf '<settings><mirrors><mirror><id>central</id><mirrorOf>central</mirrorOf><url>%s</url></mirror></mirrors></settings>\n' "$MAVEN_CENTRAL_MIRROR" > "$settings"
+          export MAVEN_ARGS="-gs $settings"
+          echo "MAVEN_ARGS=$MAVEN_ARGS" >> "$GITHUB_ENV"
+          # -U: ignore failures Central left cached in the local repository.
+          ./mvnw -B -ntp -U dependency:resolve dependency:resolve-plugins
+
       - name: Java formatting (Spotless)
         id: spotless
         run: |
@@ -301,6 +327,32 @@ jobs:
           done
           echo "::error title=Maven download failed::./mvnw could not download Maven from Maven Central or $MAVEN_CENTRAL_MIRROR after 3 attempts. Check the distributionUrl in .mvn/wrapper/maven-wrapper.properties and https://status.maven.org."
           exit 1
+
+      # Maven Central also rate-limits dependency downloads from runner IPs (HTTP 429). Resolve
+      # dependencies and plugins up front; if Central refused a transfer, retry through a
+      # global settings file that mirrors `central` (same id, so the cache stays valid) and
+      # export it via MAVEN_ARGS for the rest of the job. Later steps may still fetch a few
+      # runtime-only artifacts (Spotless formatters, Surefire providers): they follow the
+      # same choice, with Maven's own retries.
+      - name: Resolve dependencies (Central, then mirror)
+        run: |
+          set +e
+          ./mvnw -B -ntp dependency:resolve dependency:resolve-plugins 2>&1 | tee "$RUNNER_TEMP/resolve.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          (( rc == 0 )) && exit 0
+          if ! grep -q 'from/to central (https://repo.maven.apache.org' "$RUNNER_TEMP/resolve.log"; then
+            echo "::error title=Dependency resolution failed::Not a Maven Central refusal; see the error above (a typo in pom.xml, or a missing artifact)."
+            exit "$rc"
+          fi
+          refusal="$(grep -o 'status code: [0-9]*' "$RUNNER_TEMP/resolve.log" | head -1 || true)"
+          echo "::warning title=Maven Central refused a dependency download::${refusal:-no HTTP status}. Retrying through $MAVEN_CENTRAL_MIRROR for the rest of this job."
+          settings="$RUNNER_TEMP/maven-mirror-settings.xml"
+          printf '<settings><mirrors><mirror><id>central</id><mirrorOf>central</mirrorOf><url>%s</url></mirror></mirrors></settings>\n' "$MAVEN_CENTRAL_MIRROR" > "$settings"
+          export MAVEN_ARGS="-gs $settings"
+          echo "MAVEN_ARGS=$MAVEN_ARGS" >> "$GITHUB_ENV"
+          # -U: ignore failures Central left cached in the local repository.
+          ./mvnw -B -ntp -U dependency:resolve dependency:resolve-plugins
 
       - name: Test (mvn verify)
         run: ./mvnw -B -ntp verify
