@@ -420,8 +420,13 @@ jobs:
       # same choice, with Maven's own retries.
       - name: Resolve dependencies (Central, then mirror)
         run: |
+          # Multi-module: dependency:resolve resolves each module's tree first, including sibling
+          # modules that aren't built yet, and fails. go-offline skips reactor modules.
+          goals="dependency:resolve dependency:resolve-plugins"
+          if grep -q '<modules>' pom.xml; then goals="dependency:go-offline -DexcludeReactor=true"; fi
           set +e
-          ./mvnw -B -ntp dependency:resolve dependency:resolve-plugins 2>&1 | tee "$RUNNER_TEMP/resolve.log"
+          # shellcheck disable=SC2086  # $goals is a word list on purpose
+          ./mvnw -B -ntp $goals 2>&1 | tee "$RUNNER_TEMP/resolve.log"
           rc=${PIPESTATUS[0]}
           set -e
           (( rc == 0 )) && exit 0
@@ -436,7 +441,8 @@ jobs:
           export MAVEN_ARGS="-gs $settings"
           echo "MAVEN_ARGS=$MAVEN_ARGS" >> "$GITHUB_ENV"
           # -U: ignore failures Central left cached in the local repository.
-          ./mvnw -B -ntp -U dependency:resolve dependency:resolve-plugins
+          # shellcheck disable=SC2086
+          ./mvnw -B -ntp -U $goals
 
       - name: Java formatting (Spotless)
         id: spotless
@@ -536,8 +542,13 @@ jobs:
       # same choice, with Maven's own retries.
       - name: Resolve dependencies (Central, then mirror)
         run: |
+          # Multi-module: dependency:resolve resolves each module's tree first, including sibling
+          # modules that aren't built yet, and fails. go-offline skips reactor modules.
+          goals="dependency:resolve dependency:resolve-plugins"
+          if grep -q '<modules>' pom.xml; then goals="dependency:go-offline -DexcludeReactor=true"; fi
           set +e
-          ./mvnw -B -ntp dependency:resolve dependency:resolve-plugins 2>&1 | tee "$RUNNER_TEMP/resolve.log"
+          # shellcheck disable=SC2086  # $goals is a word list on purpose
+          ./mvnw -B -ntp $goals 2>&1 | tee "$RUNNER_TEMP/resolve.log"
           rc=${PIPESTATUS[0]}
           set -e
           (( rc == 0 )) && exit 0
@@ -552,7 +563,8 @@ jobs:
           export MAVEN_ARGS="-gs $settings"
           echo "MAVEN_ARGS=$MAVEN_ARGS" >> "$GITHUB_ENV"
           # -U: ignore failures Central left cached in the local repository.
-          ./mvnw -B -ntp -U dependency:resolve dependency:resolve-plugins
+          # shellcheck disable=SC2086
+          ./mvnw -B -ntp -U $goals
 
       # -am builds (and tests) the modules this one depends on, from source: never from a
       # cached snapshot of a sibling module.
