@@ -64,6 +64,8 @@ env:
   # From M3 the check verifies the base's signed build provenance instead of trusting a label.
   PLATFORM_IMAGES_SOURCE: https://github.com/patricks-org/platform-images
   PLATFORM_IMAGES_DOCS: https://github.com/patricks-org/platform-images#using-them
+  # Google's mirror of Maven Central, used when Central refuses the wrapper's Maven download.
+  MAVEN_CENTRAL_MIRROR: https://maven-central.storage-download.googleapis.com/maven2
 
 jobs:
   lint:
@@ -193,20 +195,28 @@ jobs:
           key: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
           restore-keys: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-
 
-      # On a cold cache the wrapper downloads Maven itself: one wget/curl, no retries, and
-      # Maven Central occasionally refuses that single request (seen in sample-java-app1#1).
-      # Fetch it here with retries, so later steps fail only for their own reasons.
+      # On a cold cache the wrapper downloads Maven itself: one wget/curl, no retries. Maven
+      # Central refuses some CI egress IPs outright (instant, repeated failures on GitHub's
+      # runners), so retrying Central alone doesn't help. Try Central, show its HTTP status
+      # if it refuses, then fall back to Google's Maven Central mirror: byte-identical files,
+      # and the wrapper still verifies distributionSha256Sum. The wrapper names its install
+      # dir after the download URL, so the mirror choice is exported to every later step.
       # Artifact downloads after this use Maven's resolver, which retries on its own.
-      - name: Fetch Maven via the wrapper (with retries)
+      - name: Fetch Maven via the wrapper (Central, then mirror)
         run: |
-          for attempt in 1 2 3; do
-            if ./mvnw -B -q --version > /dev/null; then exit 0; fi
-            if (( attempt < 3 )); then
-              echo "::warning title=Maven download failed::Attempt ${attempt}/3 to fetch Maven via ./mvnw failed (error above); retrying in $((attempt * 15))s."
-              sleep $((attempt * 15))
+          if ./mvnw -B -q --version > /dev/null; then exit 0; fi
+          url="$(sed -n 's/^distributionUrl=//p' .mvn/wrapper/maven-wrapper.properties | tr -d '[:space:]')"
+          status="$(curl -s -o /dev/null -I -w '%{http_code}' --max-time 20 "$url" || true)"   # 000 = no HTTP response
+          echo "::warning title=Maven Central refused the wrapper download::$url answered HTTP ${status:-000} (000 = no response: DNS/TCP/TLS). Falling back to $MAVEN_CENTRAL_MIRROR (checksum still verified)."
+          for attempt in 2 3; do
+            sleep $(((attempt - 1) * 10))
+            if MVNW_REPOURL="$MAVEN_CENTRAL_MIRROR" ./mvnw -B -q --version > /dev/null; then
+              echo "MVNW_REPOURL=$MAVEN_CENTRAL_MIRROR" >> "$GITHUB_ENV"
+              exit 0
             fi
+            echo "::warning title=Maven download failed::Attempt ${attempt}/3 (mirror) failed; see the error above."
           done
-          echo "::error title=Maven download failed::./mvnw could not download Maven after 3 attempts. Check the distributionUrl in .mvn/wrapper/maven-wrapper.properties and https://status.maven.org."
+          echo "::error title=Maven download failed::./mvnw could not download Maven from Maven Central or $MAVEN_CENTRAL_MIRROR after 3 attempts. Check the distributionUrl in .mvn/wrapper/maven-wrapper.properties and https://status.maven.org."
           exit 1
 
       - name: Java formatting (Spotless)
@@ -268,20 +278,28 @@ jobs:
           key: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
           restore-keys: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-
 
-      # On a cold cache the wrapper downloads Maven itself: one wget/curl, no retries, and
-      # Maven Central occasionally refuses that single request (seen in sample-java-app1#1).
-      # Fetch it here with retries, so later steps fail only for their own reasons.
+      # On a cold cache the wrapper downloads Maven itself: one wget/curl, no retries. Maven
+      # Central refuses some CI egress IPs outright (instant, repeated failures on GitHub's
+      # runners), so retrying Central alone doesn't help. Try Central, show its HTTP status
+      # if it refuses, then fall back to Google's Maven Central mirror: byte-identical files,
+      # and the wrapper still verifies distributionSha256Sum. The wrapper names its install
+      # dir after the download URL, so the mirror choice is exported to every later step.
       # Artifact downloads after this use Maven's resolver, which retries on its own.
-      - name: Fetch Maven via the wrapper (with retries)
+      - name: Fetch Maven via the wrapper (Central, then mirror)
         run: |
-          for attempt in 1 2 3; do
-            if ./mvnw -B -q --version > /dev/null; then exit 0; fi
-            if (( attempt < 3 )); then
-              echo "::warning title=Maven download failed::Attempt ${attempt}/3 to fetch Maven via ./mvnw failed (error above); retrying in $((attempt * 15))s."
-              sleep $((attempt * 15))
+          if ./mvnw -B -q --version > /dev/null; then exit 0; fi
+          url="$(sed -n 's/^distributionUrl=//p' .mvn/wrapper/maven-wrapper.properties | tr -d '[:space:]')"
+          status="$(curl -s -o /dev/null -I -w '%{http_code}' --max-time 20 "$url" || true)"   # 000 = no HTTP response
+          echo "::warning title=Maven Central refused the wrapper download::$url answered HTTP ${status:-000} (000 = no response: DNS/TCP/TLS). Falling back to $MAVEN_CENTRAL_MIRROR (checksum still verified)."
+          for attempt in 2 3; do
+            sleep $(((attempt - 1) * 10))
+            if MVNW_REPOURL="$MAVEN_CENTRAL_MIRROR" ./mvnw -B -q --version > /dev/null; then
+              echo "MVNW_REPOURL=$MAVEN_CENTRAL_MIRROR" >> "$GITHUB_ENV"
+              exit 0
             fi
+            echo "::warning title=Maven download failed::Attempt ${attempt}/3 (mirror) failed; see the error above."
           done
-          echo "::error title=Maven download failed::./mvnw could not download Maven after 3 attempts. Check the distributionUrl in .mvn/wrapper/maven-wrapper.properties and https://status.maven.org."
+          echo "::error title=Maven download failed::./mvnw could not download Maven from Maven Central or $MAVEN_CENTRAL_MIRROR after 3 attempts. Check the distributionUrl in .mvn/wrapper/maven-wrapper.properties and https://status.maven.org."
           exit 1
 
       - name: Test (mvn verify)
