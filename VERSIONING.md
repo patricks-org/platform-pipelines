@@ -21,7 +21,7 @@ What makes the moving tag safe: a tag ruleset restricts creating, moving and del
 
 - Removing or renaming an input or output, or changing an input's type or default in a way that changes behaviour.
 - Requiring a new consumer permission or a new file or plugin in the consumer repo.
-- Changing what gets pushed or when (registry, tag scheme, push policy), or changing the signing identity.
+- Changing what gets pushed or when (registry, tag scheme, push policy), or changing the signing identity. Pushing the same artifact earlier, or reusing it instead of rebuilding, is not breaking when registry, tag, digest semantics and outputs stay the same (v2.1.0: build once in the merge queue).
 
 Adding an optional input or a new output, tightening something internal, or bumping a pinned action or tool is a minor or patch release.
 

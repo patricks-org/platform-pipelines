@@ -2,6 +2,15 @@
 
 All notable changes to the golden-path workflows. Versions follow [VERSIONING.md](VERSIONING.md).
 
+## v2.1.0 (2026-12-14)
+
+No consumer changes needed.
+
+- **Build once through the merge queue.** `merge_group` (into the default branch) now pushes and signs `sha-<commit>`; GitHub fast-forwards main to exactly that commit, so the push to main no longer rebuilds. A new `promote queue build` job verifies the image's provenance names this exact commit and the golden path, and hands its digest to the outputs (`gitops-bump` deploys it). If no queue build exists (merged around the queue), main falls back to building and signing, with a warning.
+- **Base images are verified by signed provenance, not by label.** Lint's *Platform base images* step requires each `FROM` to carry SLSA provenance signed by `patricks-org/platform-images/.github/workflows/publish.yml` on main (`gh attestation verify --bundle-from-oci`). Bases published before platform-images `d559bd1` have none: bump to a newer digest.
+- `gitops-bump`: verifies the provenance names exactly the commit on main (`--source-digest`) and accepts builds from main or its merge queue; the PR now auto-merges once the gitops repo's required checks pass instead of merging immediately. The job is named `bump` (was the unevaluated `bump ${{ inputs.environment }}` when skipped).
+- `plan` warns when the `image-name` input differs from the repository name: admission only admits `ghcr.io/<owner>/<name>` built from `<owner>/<name>`.
+
 ## v2.0.0 (2026-12-14)
 
 Breaking: consumers must grant `id-token: write` and `attestations: write`, and the required check is now `golden-path / gate`. Migration: copy the README example (add the two permissions, `merge_group`, `@v2`) and require `golden-path / gate` instead of the individual jobs.

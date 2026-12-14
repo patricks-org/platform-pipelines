@@ -1,7 +1,8 @@
 # Golden path, delivery half: after `java-service` pushed and signed an image from the default
 # branch, verify its provenance and point the app's dev overlay in the gitops repo at the new
-# digest. Dev is continuously deployed: the bump PR merges immediately; stage and prod are
-# promoted by PR in the gitops repo itself.
+# digest. Dev is continuously deployed: the bump PR auto-merges as soon as the gitops repo's
+# required checks (`validate`) pass; stage and prod are promoted by PR in the gitops repo,
+# where code owners must approve prod (pipeline-lab ADR 0017).
 #
 #   gitops:
 #     needs: golden-path
@@ -41,7 +42,7 @@ on:
         type: string
         default: gitops
       merge:
-        description: Merge the bump PR right away (continuous deployment to this environment).
+        description: Auto-merge the bump PR once the gitops repo's required checks pass (continuous deployment to this environment).
         type: boolean
         default: true
     secrets:
@@ -62,7 +63,7 @@ concurrency:
 
 jobs:
   bump:
-    name: bump ${{ inputs.environment }}
+    name: bump
     # Only the default branch deploys; PR images go to previews through the PR generator.
     if: >-
       inputs.image-ref != '' && github.event_name == 'push' &&
@@ -82,18 +83,29 @@ jobs:
       REPO: ${{ github.repository }}
       OWNER: ${{ github.repository_owner }}
     steps:
-      # Refuse to deploy anything the golden path did not build and sign, even from here.
+      # Refuse to deploy anything the golden path did not build and sign from exactly the commit
+      # now on the default branch. With build-once that build ran in the merge queue
+      # (ref refs/heads/gh-readonly-queue/<branch>/...), which main was fast-forwarded to.
       - name: Verify build provenance
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SHA: ${{ github.sha }}
         run: |
-          gh attestation verify "oci://$IMAGE_REF" \
+          ref="$(gh attestation verify "oci://$IMAGE_REF" \
             --owner "$OWNER" \
             --signer-workflow patricks-org/platform-pipelines/.github/workflows/java-service.yml \
             --predicate-type https://slsa.dev/provenance/v1 \
-            --source-ref "refs/heads/$DEFAULT_BRANCH" \
-            --format json --jq '.[0].verificationResult.signature.certificate | {subjectAlternativeName, sourceRepositoryRef, sourceRepositoryDigest}'
+            --source-digest "$SHA" \
+            --format json --jq '.[0].verificationResult.statement.predicate.buildDefinition.externalParameters.workflow.ref')"
+          echo "Built from $SHA at $ref"
+          case "$ref" in
+            "refs/heads/$DEFAULT_BRANCH"|"refs/heads/gh-readonly-queue/$DEFAULT_BRANCH/"*) ;;
+            *)
+              echo "::error title=Not a default-branch build::$IMAGE_REF was built at $ref, not on $DEFAULT_BRANCH or its merge queue."
+              exit 1
+              ;;
+          esac
 
       - name: Mint gitops token
         id: token
@@ -175,6 +187,7 @@ jobs:
           fi
           echo "url=$url" >> "$GITHUB_OUTPUT"
           if [[ "$MERGE" == "true" ]]; then
-            gh pr merge "$url" --squash --delete-branch
+            # --auto: merge when required checks pass; immediately if they already have.
+            gh pr merge "$url" --auto --squash --delete-branch
           fi
           echo "### gitops: [$APP → $ENVIRONMENT]($url)" >> "$GITHUB_STEP_SUMMARY"
