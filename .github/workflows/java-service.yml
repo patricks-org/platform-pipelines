@@ -66,9 +66,10 @@ concurrency:
 env:
   MISE_VERSION: 2026.12.7
   HADOLINT_IMAGE: hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
-  # Base images count as platform images when their source label names this repo (ADR 0008).
-  # From M3 the check verifies the base's signed build provenance instead of trusting a label.
-  PLATFORM_IMAGES_SOURCE: https://github.com/patricks-org/platform-images
+  # A base image is a platform image when it carries SLSA build provenance signed by this
+  # workflow, built from platform-images' main (pipeline-lab ADR 0015). Labels can be forged;
+  # the Sigstore certificate can't.
+  PLATFORM_IMAGES_SIGNER: patricks-org/platform-images/.github/workflows/publish.yml
   PLATFORM_IMAGES_DOCS: https://github.com/patricks-org/platform-images#using-them
   # Google's mirror of Maven Central, used when Central refuses the wrapper's Maven download.
   MAVEN_CENTRAL_MIRROR: https://maven-central.storage-download.googleapis.com/maven2
@@ -168,14 +169,17 @@ jobs:
           exit "$missing"
 
       # Every FROM must be a platform image pinned by digest. Language-agnostic on purpose:
-      # ownership is read from the image (its source label), not from a list of names, so a
-      # new platform image (another language) passes without a golden-path release.
+      # ownership is proven by the image's signed provenance (signer = platform-images'
+      # publish workflow on main), not by a list of names, so a new platform image (another
+      # language) passes without a golden-path release.
       # Writes line/ref/JDK label per base to $RUNNER_TEMP for the JDK parity check below.
       - name: Platform base images
         id: bases
         if: ${{ !cancelled() }}
         env:
           DOCKERFILE: ${{ inputs.dockerfile }}
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
         run: |
           bases="$RUNNER_TEMP/platform-bases.tsv"
           : > "$bases"
@@ -195,14 +199,18 @@ jobs:
             elif ! config="$(docker buildx imagetools inspect "$image" --format '{{json .Image}}' 2>&1)"; then
               err "$line" "Could not read $image from its registry ($config). Platform images are public; check the reference for typos."
             else
-              # .Image is one config for a single-platform ref, a platform->config map for an index.
-              labels() { jq -r --arg k "$1" 'if has("config") then [.] else [.[]] end | map(.config.Labels[$k] // "") | unique | join(",")' <<< "$config"; }
-              source="$(labels org.opencontainers.image.source)"
-              if [[ "$source" != "$PLATFORM_IMAGES_SOURCE" ]]; then
-                err "$line" "FROM ${image%@*} is not a platform image (its source is '${source:-unset}', expected $PLATFORM_IMAGES_SOURCE). Build on the platform's builder/runtime images; see $PLATFORM_IMAGES_DOCS"
+              # name@digest without the tag (the last path segment may carry :tag).
+              name="${image%@*}"; last="${name##*/}"
+              if [[ "$last" == *:* ]]; then name="${name%:*}"; fi
+              if ! proof="$(gh attestation verify "oci://${name}@${image##*@}" --bundle-from-oci \
+                    --owner "$OWNER" --signer-workflow "$PLATFORM_IMAGES_SIGNER" --source-ref refs/heads/main \
+                    --format json --jq '.[0].verificationResult.signature.certificate.sourceRepositoryDigest' 2>&1)"; then
+                err "$line" "FROM ${image%@*} is not a platform image: it has no build provenance signed by $PLATFORM_IMAGES_SIGNER on main ($(tail -1 <<< "$proof")). Build on the platform's builder/runtime images, at a digest published after provenance was added; see $PLATFORM_IMAGES_DOCS"
               else
+                # .Image is one config for a single-platform ref, a platform->config map for an index.
+                labels() { jq -r --arg k "$1" 'if has("config") then [.] else [.[]] end | map(.config.Labels[$k] // "") | unique | join(",")' <<< "$config"; }
                 printf '%s\t%s\t%s\n' "$line" "$image" "$(labels io.github.patricks-org.jdk.version)" >> "$bases"
-                echo "ok  line $line: ${image%@*} (platform image)"
+                echo "ok  line $line: ${image%@*} (platform image, provenance from platform-images@${proof:0:7})"
               fi
             fi
             if [[ -n "$alias" ]]; then stages[$alias]=1; fi
