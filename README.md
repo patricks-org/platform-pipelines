@@ -46,7 +46,7 @@ jobs:
 
 | Input | Default | Meaning |
 |---|---|---|
-| `image-name` | repository name | Image name under `ghcr.io/<owner>/` |
+| `image-name` | repository name | Image name under `ghcr.io/<owner>/`. Keep the default: admission only admits images named after the repository they were built from. |
 | `dockerfile` | `Dockerfile` | Path to the Dockerfile |
 | `context` | `.` | Docker build context |
 | `platforms` | `linux/amd64,linux/arm64` | Image platforms |
@@ -57,10 +57,10 @@ jobs:
 
 ### What it does
 
-1. **lint** (parallel with test): checks the consumer contract. It then checks that every `FROM` is a platform base image pinned by digest, and that the platform images ship the JDK pinned in `mise.toml`. Finally it runs `spotless:check` (Java formatting) and hadolint (Dockerfile).
+1. **lint** (parallel with test): checks the consumer contract. It then checks that every `FROM` is a platform base image pinned by digest, proven by its SLSA provenance signed by `platform-images`' publish workflow (labels can be forged), and that the platform images ship the JDK pinned in `mise.toml`. Finally it runs `spotless:check` (Java formatting) and hadolint (Dockerfile).
 2. **test**: `./mvnw verify` on the JDK pinned in the repo's `mise.toml`. Surefire reports are uploaded as the `test-reports` artifact.
-0. **plan**: decides what this event needs. Pull requests that only touch docs (`*.md`, `docs/`, `LICENSE`) skip lint, test and the image. `merge_group` always verifies and builds, never pushes. The default branch and same-repo PRs push and sign.
-3. **build image** (after lint and test pass): a multi-arch build with `SKIP_TESTS=true`, since the tests already ran. The default branch pushes `sha-<commit>`; same-repo PRs push `pr-<number>-<head sha>` (what the preview ApplicationSet deploys). Fork PRs and the merge queue build without pushing. The golden path stamps the app's own OCI labels (`source`, `title`, `revision`, `created`, and `base.name`/`base.digest` of the runtime base) over the ones inherited from the platform image. It also writes `source` as an index annotation, which is where GHCR looks for multi-arch images.
+0. **plan**: decides what this event needs. Pull requests that only touch docs (`*.md`, `docs/`, `LICENSE`) skip lint, test and the image. The merge queue verifies, builds, pushes and signs: that is the release build, because main is fast-forwarded to exactly the tested commit. The push to main then **promotes** that image (verifying its provenance names the commit) instead of rebuilding. Same-repo PRs push and sign preview images.
+3. **build image** (after lint and test pass): a multi-arch build with `SKIP_TESTS=true`, since the tests already ran. The merge queue pushes `sha-<commit>`; same-repo PRs push `pr-<number>-<head sha>` (what the preview ApplicationSet deploys). Fork PRs build without pushing. A push to main builds only when the commit skipped the queue. The golden path stamps the app's own OCI labels (`source`, `title`, `revision`, `created`, and `base.name`/`base.digest` of the runtime base) over the ones inherited from the platform image. It also writes `source` as an index annotation, which is where GHCR looks for multi-arch images.
 4. **sign and attest** (pushed images only, in its own job so the build never holds an OIDC token): `cosign sign` (keyless; a Sigstore bundle stored as an OCI referrer), an SPDX SBOM from syft, and `actions/attest` SLSA v1 build provenance plus an SBOM attestation, both pushed to the registry and to the GitHub attestations API. The certificate identity is this workflow, not the app:
    `https://github.com/patricks-org/platform-pipelines/.github/workflows/java-service.yml@refs/tags/v2` (issuer `https://token.actions.githubusercontent.com`).
 5. **gate**: the single required check.
