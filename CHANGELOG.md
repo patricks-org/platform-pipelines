@@ -2,6 +2,18 @@
 
 All notable changes to the golden-path workflows. Versions follow [VERSIONING.md](VERSIONING.md).
 
+## v2.2.0 (2026-12-14)
+
+No consumer changes needed.
+
+- **Test matrix over affected Maven modules.** `plan` reads the root pom's `<modules>` and each module's dependencies. On a PR it tests the modules whose files changed plus every module that depends on them, transitively. Anything outside a module that isn't docs (root pom, wrapper, `mise.toml`, Dockerfile, workflows) tests all modules; so do the merge queue and main. `test` becomes one job per module (`test (<module>)`, `./mvnw -pl <module> -am verify`); a single-module repo gets one `test (.)` job. Test reports are uploaded per module (`test-reports-<module>`).
+- *Resolve dependencies* uses `dependency:go-offline -DexcludeReactor=true` for multi-module builds (`dependency:resolve` would look for not-yet-built sibling modules in Maven Central).
+- Multi-module apps build with `ENV PLATFORM_MODULE=<module>` on platform-images `acc2afc` or later.
+
+## v1.0.1 (2026-12-14, `release/v1` branch)
+
+- Deprecation: every v1 run warns that v1 gets security fixes only until 2027-03-14 and links the v2 migration.
+
 ## v2.1.0 (2026-12-14)
 
 No consumer changes needed.
