@@ -193,18 +193,42 @@ jobs:
           key: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
           restore-keys: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-
 
+      # On a cold cache the wrapper downloads Maven itself: one wget/curl, no retries, and
+      # Maven Central occasionally refuses that single request (seen in sample-java-app1#1).
+      # Fetch it here with retries, so later steps fail only for their own reasons.
+      # Artifact downloads after this use Maven's resolver, which retries on its own.
+      - name: Fetch Maven via the wrapper (with retries)
+        run: |
+          for attempt in 1 2 3; do
+            if ./mvnw -B -q --version > /dev/null; then exit 0; fi
+            if (( attempt < 3 )); then
+              echo "::warning title=Maven download failed::Attempt ${attempt}/3 to fetch Maven via ./mvnw failed (error above); retrying in $((attempt * 15))s."
+              sleep $((attempt * 15))
+            fi
+          done
+          echo "::error title=Maven download failed::./mvnw could not download Maven after 3 attempts. Check the distributionUrl in .mvn/wrapper/maven-wrapper.properties and https://status.maven.org."
+          exit 1
+
       - name: Java formatting (Spotless)
         id: spotless
-        run: ./mvnw -B -ntp spotless:check
+        run: |
+          set -o pipefail
+          ./mvnw -B -ntp spotless:check 2>&1 | tee "$RUNNER_TEMP/spotless.log"
 
+      # Only blame formatting when Spotless says so; any other failure (plugin resolution,
+      # a broken pom) gets pointed back at its own error instead of a misleading fix.
       - name: Explain formatting failure
         if: failure() && steps.spotless.outcome == 'failure'
         run: |
-          echo "::error title=Formatting check failed::Run './mvnw spotless:apply' locally and commit the result."
-          {
-            echo "### Formatting check failed"
-            echo "Run \`./mvnw spotless:apply\` locally, then commit the changes."
-          } >> "$GITHUB_STEP_SUMMARY"
+          if grep -q 'format violations' "$RUNNER_TEMP/spotless.log" 2>/dev/null; then
+            echo "::error title=Formatting check failed::Run './mvnw spotless:apply' locally and commit the result."
+            {
+              echo "### Formatting check failed"
+              echo "Run \`./mvnw spotless:apply\` locally, then commit the changes."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error title=Spotless did not run::'./mvnw spotless:check' failed before checking any formatting, so this is not a formatting problem. See the error in the Spotless step's log."
+          fi
 
       - name: Dockerfile lint (hadolint)
         if: ${{ !cancelled() }}
@@ -243,6 +267,22 @@ jobs:
             ~/.m2/wrapper
           key: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
           restore-keys: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-
+
+      # On a cold cache the wrapper downloads Maven itself: one wget/curl, no retries, and
+      # Maven Central occasionally refuses that single request (seen in sample-java-app1#1).
+      # Fetch it here with retries, so later steps fail only for their own reasons.
+      # Artifact downloads after this use Maven's resolver, which retries on its own.
+      - name: Fetch Maven via the wrapper (with retries)
+        run: |
+          for attempt in 1 2 3; do
+            if ./mvnw -B -q --version > /dev/null; then exit 0; fi
+            if (( attempt < 3 )); then
+              echo "::warning title=Maven download failed::Attempt ${attempt}/3 to fetch Maven via ./mvnw failed (error above); retrying in $((attempt * 15))s."
+              sleep $((attempt * 15))
+            fi
+          done
+          echo "::error title=Maven download failed::./mvnw could not download Maven after 3 attempts. Check the distributionUrl in .mvn/wrapper/maven-wrapper.properties and https://status.maven.org."
+          exit 1
 
       - name: Test (mvn verify)
         run: ./mvnw -B -ntp verify
