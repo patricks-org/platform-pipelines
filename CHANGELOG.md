@@ -2,7 +2,7 @@
 
 All notable changes to the golden-path workflows. Versions follow [VERSIONING.md](VERSIONING.md).
 
-## v1.0.0
+## v1.0.0 (2026-12-14)
 
 First release of `java-service.yml`.
 
