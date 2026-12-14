@@ -1,0 +1,180 @@
+# Golden path, delivery half: after `java-service` pushed and signed an image from the default
+# branch, verify its provenance and point the app's dev overlay in the gitops repo at the new
+# digest. Dev is continuously deployed: the bump PR merges immediately; stage and prod are
+# promoted by PR in the gitops repo itself.
+#
+#   gitops:
+#     needs: golden-path
+#     uses: patricks-org/platform-pipelines/.github/workflows/gitops-bump.yml@v2
+#     with:
+#       image-ref: ${{ needs.golden-path.outputs.image-ref }}
+#       client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
+#     secrets:
+#       private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+#
+# GITHUB_TOKEN can't write to another repository, so the write goes through a GitHub App
+# installed only on the gitops repo (contents + pull requests). Its private key is the lab's
+# one stored secret (pipeline-lab ADR 0012). Each run mints a one-hour installation token.
+name: gitops-bump
+
+on:
+  workflow_call:
+    inputs:
+      image-ref:
+        description: image@sha256:... from java-service. Empty (nothing pushed) means no-op.
+        type: string
+        required: true
+      client-id:
+        description: Client ID of the GitHub App installed on the gitops repo.
+        type: string
+        required: true
+      app:
+        description: App directory under apps/ in the gitops repo. Defaults to the repository name.
+        type: string
+        default: ""
+      environment:
+        description: Overlay to bump.
+        type: string
+        default: dev
+      gitops-repo:
+        description: Name of the gitops repo, in the same organization.
+        type: string
+        default: gitops
+      merge:
+        description: Merge the bump PR right away (continuous deployment to this environment).
+        type: boolean
+        default: true
+    secrets:
+      private-key:
+        description: Private key of that GitHub App.
+        required: true
+    outputs:
+      pr-url:
+        description: URL of the bump PR (empty when nothing changed).
+        value: ${{ jobs.bump.outputs.pr-url }}
+
+permissions: {}
+
+concurrency:
+  # One bump per app and environment at a time; a newer digest supersedes a queued one.
+  group: gitops-bump-${{ github.repository }}-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: bump ${{ inputs.environment }}
+    # Only the default branch deploys; PR images go to previews through the PR generator.
+    if: >-
+      inputs.image-ref != '' && github.event_name == 'push' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      pr-url: ${{ steps.pr.outputs.url }}
+    env:
+      IMAGE_REF: ${{ inputs.image-ref }}
+      ENVIRONMENT: ${{ inputs.environment }}
+      GITOPS_REPO: ${{ inputs.gitops-repo }}
+      INPUT_APP: ${{ inputs.app }}
+      REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+    steps:
+      # Refuse to deploy anything the golden path did not build and sign, even from here.
+      - name: Verify build provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          gh attestation verify "oci://$IMAGE_REF" \
+            --owner "$OWNER" \
+            --signer-workflow patricks-org/platform-pipelines/.github/workflows/java-service.yml \
+            --predicate-type https://slsa.dev/provenance/v1 \
+            --source-ref "refs/heads/$DEFAULT_BRANCH" \
+            --format json --jq '.[0].verificationResult.signature.certificate | {subjectAlternativeName, sourceRepositoryRef, sourceRepositoryDigest}'
+
+      - name: Mint gitops token
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.client-id }}
+          private-key: ${{ secrets.private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.gitops-repo }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/${{ inputs.gitops-repo }}
+          token: ${{ steps.token.outputs.token }}
+          persist-credentials: true   # this job pushes the bump branch with the App token
+          path: gitops
+
+      # yq (mikefarah v4) is preinstalled on ubuntu-24.04 runners.
+      - name: Point the overlay at the new digest
+        id: edit
+        working-directory: gitops
+        run: |
+          app="${INPUT_APP:-${REPO#*/}}"
+          image="${IMAGE_REF%@*}" digest="${IMAGE_REF#*@}"
+          file="apps/$app/overlays/$ENVIRONMENT/kustomization.yaml"
+          if [[ ! -f "$file" ]]; then
+            echo "::error title=No overlay::$OWNER/$GITOPS_REPO has no $file. Add the app to the gitops repo first (apps/$app/base + overlays/$ENVIRONMENT)."
+            exit 1
+          fi
+          if ! yq -e ".images[] | select(.name == \"$image\")" "$file" > /dev/null; then
+            echo "::error file=$file,title=Image not in overlay::$file has no images entry named $image."
+            exit 1
+          fi
+          current="$(yq ".images[] | select(.name == \"$image\") | .digest" "$file")"
+          echo "current=$current new=$digest"
+          if [[ "$current" == "$digest" ]]; then
+            echo "::notice title=Already deployed::$ENVIRONMENT already runs $digest."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          yq -i "(.images[] | select(.name == \"$image\") | .digest) = \"$digest\"" "$file"
+          {
+            echo "changed=true"
+            echo "app=$app"
+            echo "file=$file"
+            echo "branch=bump/$app-$ENVIRONMENT-${digest:7:12}"
+            echo "previous=$current"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open the bump PR
+        id: pr
+        if: steps.edit.outputs.changed == 'true'
+        working-directory: gitops
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          APP: ${{ steps.edit.outputs.app }}
+          FILE: ${{ steps.edit.outputs.file }}
+          BRANCH: ${{ steps.edit.outputs.branch }}
+          PREVIOUS: ${{ steps.edit.outputs.previous }}
+          MERGE: ${{ inputs.merge }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SLUG: ${{ steps.token.outputs.app-slug }}
+        run: |
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${SLUG}[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -qam "$APP: deploy ${IMAGE_REF#*@} to $ENVIRONMENT" -m "From $REPO@$SHA ($RUN_URL)"
+          git push -f origin "$BRANCH"
+          # shellcheck disable=SC2016  # backticks are Markdown, not command substitution
+          body="$(printf 'Deploys `%s` to **%s**.\n\n| | |\n|---|---|\n| source | %s@%s |\n| previous | `%s` |\n| build | %s |\n\nProvenance verified: built and signed by the golden path from the default branch.\nRoll back by reverting this PR.' \
+            "$IMAGE_REF" "$ENVIRONMENT" "$REPO" "$SHA" "$PREVIOUS" "$RUN_URL")"
+          url="$(gh pr list --head "$BRANCH" --json url --jq '.[0].url')"
+          if [[ -z "$url" ]]; then
+            url="$(gh pr create --base main --head "$BRANCH" --title "$APP: deploy to $ENVIRONMENT (${IMAGE_REF#*@sha256:})" --body "$body")"
+            url="${url##*$'\n'}"
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          if [[ "$MERGE" == "true" ]]; then
+            gh pr merge "$url" --squash --delete-branch
+          fi
+          echo "### gitops: [$APP → $ENVIRONMENT]($url)" >> "$GITHUB_STEP_SUMMARY"
