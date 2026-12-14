@@ -2,6 +2,15 @@
 
 All notable changes to the golden-path workflows. Versions follow [VERSIONING.md](VERSIONING.md).
 
+## v2.0.0 (2026-12-14)
+
+Breaking: consumers must grant `id-token: write` and `attestations: write`, and the required check is now `golden-path / gate`. Migration: copy the README example (add the two permissions, `merge_group`, `@v2`) and require `golden-path / gate` instead of the individual jobs.
+
+- **Supply chain.** New `sign and attest` job (only job with `id-token: write`): cosign 3.1.6 keyless signature, syft SPDX SBOM, `actions/attest` SLSA v1 build provenance and SBOM attestation, all pushed to GHCR as OCI referrers. Signer identity: `.../java-service.yml@refs/tags/v2`.
+- **plan** job: docs-only PRs skip lint, test and the image; `merge_group` verifies and builds without pushing; PR images are tagged `pr-<number>-<head sha>` (previews), default-branch images `sha-<commit>`.
+- **gate** job (`if: always()`): the single required check.
+- New reusable workflow `gitops-bump.yml`: verifies the image's provenance (default branch, golden-path signer) and deploys its digest to the gitops repo's dev overlay through a GitHub App token.
+
 ## v1.0.0 (2026-12-14)
 
 First release of `java-service.yml`.

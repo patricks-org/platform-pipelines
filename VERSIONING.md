@@ -9,11 +9,11 @@ The golden-path workflows are a product with an API. The API is each workflow's 
 | `vMAJOR.MINOR.PATCH`, e.g. `v1.0.0` | Never | The release record. Pin one only to reproduce or bisect. |
 | `vMAJOR`, e.g. `v1` | Yes, to the latest `v1.x.y` | **What consumers reference.** |
 
-Consumers reference `@v1`. This is a deliberate exception to pin-by-SHA:
+Consumers reference the moving major, today `@v2`. This is a deliberate exception to pin-by-SHA:
 
 - It is first-party code, released by the platform team through a reviewed PR, not a third-party action.
 - Fixes and security updates reach every consumer without a fleet of bump PRs. That bump-PR lag was the main pain of a shared library at scale.
-- The Sigstore signing identity becomes the stable `.../java-service.yml@refs/tags/v1`, which admission policy can pin exactly.
+- The Sigstore signing identity is the stable `.../java-service.yml@refs/tags/v2`, which admission policy can pin (the lab's Kyverno policy accepts any `refs/tags/vN`, so a new major doesn't need a policy change on day one).
 
 What makes the moving tag safe: a tag ruleset restricts creating, moving and deleting `v*` tags to the platform maintainers; `v1` only ever moves to a commit that already carries an immutable `v1.x.y` tag; and `main` passes `self-test` before it is tagged.
 
