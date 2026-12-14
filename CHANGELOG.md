@@ -6,8 +6,11 @@ All notable changes to the golden-path workflows. Versions follow [VERSIONING.md
 
 First release of `java-service.yml`.
 
-- Parallel `lint` (consumer-contract check, Spotless, hadolint) and `test` (`./mvnw verify` on the `mise.toml` JDK, reports uploaded) jobs.
+- Parallel `lint` (consumer-contract check, platform-base check, JDK parity check, Spotless, hadolint) and `test` (`./mvnw verify` on the `mise.toml` JDK, reports uploaded) jobs.
 - `build image`: multi-arch (`linux/amd64,linux/arm64`) Buildx build with the GHA layer cache. It pushes to GHCR by digest on the default branch and same-repo PRs, and only builds on fork PRs.
 - The Maven cache key rolls over monthly (`maven-<os>-<yyyy-mm>-<pom hash>`), so stale artifacts brought back by the `restore-keys` fallback can't accumulate indefinitely.
+- Platform-base enforcement: every `FROM` must be a digest-pinned image whose `org.opencontainers.image.source` is `patricks-org/platform-images`. It's language-agnostic, and each violation gets an actionable error.
+- JDK parity: the `mise.toml` Temurin pin must equal the `io.github.patricks-org.jdk.version` label of the platform images.
+- App OCI labels (`source`, `title`, `revision`, `created`, `base.name`, `base.digest`) override the ones inherited from the platform base. `source` is also written as an index annotation for GHCR.
 - Outputs `image`, `digest`, `image-ref` and `pushed`.
 - Least-privilege `permissions` per job; every action pinned by commit SHA.

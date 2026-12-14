@@ -9,7 +9,8 @@
 #       uses: patricks-org/platform-pipelines/.github/workflows/java-service.yml@v1
 #
 # Contract with the consumer repo: Maven wrapper (./mvnw), mise.toml pinning the JDK,
-# spotless-maven-plugin configured, and a Dockerfile that accepts ARG SKIP_TESTS.
+# spotless-maven-plugin configured, and a Dockerfile built only on platform base images
+# (pinned by digest) that accepts ARG SKIP_TESTS.
 #
 # Every action is pinned by full commit SHA; the comment is the release it came from.
 name: java-service
@@ -59,6 +60,10 @@ concurrency:
 env:
   MISE_VERSION: 2026.12.7
   HADOLINT_IMAGE: hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
+  # Base images count as platform images when their source label names this repo (ADR 0008).
+  # From M3 the check verifies the base's signed build provenance instead of trusting a label.
+  PLATFORM_IMAGES_SOURCE: https://github.com/patricks-org/platform-images
+  PLATFORM_IMAGES_DOCS: https://github.com/patricks-org/platform-images#using-them
 
 jobs:
   lint:
@@ -84,6 +89,88 @@ jobs:
             fi
           done
           exit "$missing"
+
+      # Every FROM must be a platform image pinned by digest. Language-agnostic on purpose:
+      # ownership is read from the image (its source label), not from a list of names, so a
+      # new platform image (another language) passes without a golden-path release.
+      # Writes line/ref/JDK label per base to $RUNNER_TEMP for the JDK parity check below.
+      - name: Platform base images
+        id: bases
+        if: ${{ !cancelled() }}
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          bases="$RUNNER_TEMP/platform-bases.tsv"
+          : > "$bases"
+          if [[ ! -f "$DOCKERFILE" ]]; then exit 0; fi   # the contract check reported it
+          declare -A stages=()
+          status=0
+          err() { echo "::error file=$DOCKERFILE,line=$1,title=Not a platform base image::$2"; status=1; }
+
+          # "<line> <image> <alias>" per FROM; --flags skipped, alias empty without AS.
+          while read -r line image alias; do
+            if [[ -n "${stages[$image]:-}" ]]; then
+              :   # FROM <earlier stage>: nothing to check
+            elif [[ "$image" == *'$'* ]]; then
+              err "$line" "FROM $image uses a build argument. The golden path needs a literal, digest-pinned platform image here so it can verify what you build on."
+            elif [[ ! "$image" =~ @sha256:[0-9a-f]{64}$ ]]; then
+              err "$line" "FROM $image is not pinned by digest. Pin it as <image>:<tag>@sha256:<index digest>; see $PLATFORM_IMAGES_DOCS"
+            elif ! config="$(docker buildx imagetools inspect "$image" --format '{{json .Image}}' 2>&1)"; then
+              err "$line" "Could not read $image from its registry ($config). Platform images are public; check the reference for typos."
+            else
+              # .Image is one config for a single-platform ref, a platform->config map for an index.
+              labels() { jq -r --arg k "$1" 'if has("config") then [.] else [.[]] end | map(.config.Labels[$k] // "") | unique | join(",")' <<< "$config"; }
+              source="$(labels org.opencontainers.image.source)"
+              if [[ "$source" != "$PLATFORM_IMAGES_SOURCE" ]]; then
+                err "$line" "FROM ${image%@*} is not a platform image (its source is '${source:-unset}', expected $PLATFORM_IMAGES_SOURCE). Build on the platform's builder/runtime images; see $PLATFORM_IMAGES_DOCS"
+              else
+                printf '%s\t%s\t%s\n' "$line" "$image" "$(labels io.github.patricks-org.jdk.version)" >> "$bases"
+                echo "ok  line $line: ${image%@*} (platform image)"
+              fi
+            fi
+            if [[ -n "$alias" ]]; then stages[$alias]=1; fi
+          done < <(awk '
+            toupper($1) == "FROM" {
+              img = ""; alias = ""
+              for (i = 2; i <= NF; i++) {
+                if (img == "" && $i !~ /^--/) img = $i
+                else if (img != "" && toupper($i) == "AS" && i < NF) alias = $(i + 1)
+              }
+              print NR, img, alias
+            }' "$DOCKERFILE")
+          exit "$status"
+
+      # The JDK in CI (mise.toml) must be the JDK the image is built and run with. Both platform
+      # Java images carry io.github.patricks-org.jdk.version; mise.toml pins e.g.
+      # temurin-21.0.13.1+2.0.LTS, which is the same build as 21.0.13.1+2.
+      - name: JDK parity (mise.toml vs platform images)
+        if: ${{ !cancelled() && steps.bases.outcome == 'success' }}
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          pin="$(sed -n 's/^[[:space:]]*java[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' mise.toml 2>/dev/null | head -1)"
+          if [[ ! "$pin" =~ ^temurin-([0-9.]+\+[0-9]+) ]]; then
+            echo "::error file=mise.toml,title=JDK not pinned exactly::mise.toml must pin an exact Temurin build (e.g. java = \"temurin-21.0.13.1+2.0.LTS\"), the same build the platform images ship. Found: '${pin:-no java entry}'."
+            exit 1
+          fi
+          want="${BASH_REMATCH[1]}"
+          status=0
+          checked=0
+          while IFS=$'\t' read -r line image jdk; do
+            [[ -n "$jdk" ]] || continue
+            checked=$((checked + 1))
+            if [[ "$jdk" != "$want" ]]; then
+              echo "::error file=$DOCKERFILE,line=$line,title=JDK mismatch::${image%@*} ships JDK $jdk but mise.toml pins $want ($pin). CI tests on one JDK and the image runs another. Bump them together: move mise.toml (and mise.lock) to $jdk, or use the platform image digest that ships $want."
+              status=1
+            else
+              echo "ok  line $line: ${image%@*} ships JDK $jdk = mise.toml"
+            fi
+          done < "$RUNNER_TEMP/platform-bases.tsv"
+          if (( checked == 0 )); then
+            echo "::error file=$DOCKERFILE,title=No Java platform image::No FROM image carries io.github.patricks-org.jdk.version, so this is not built on the platform Java images. See $PLATFORM_IMAGES_DOCS"
+            status=1
+          fi
+          exit "$status"
 
       - name: Install toolchain from mise.toml
         uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
@@ -196,6 +283,8 @@ jobs:
         id: meta
         env:
           INPUT_IMAGE_NAME: ${{ inputs.image-name }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          PLATFORMS: ${{ inputs.platforms }}
           REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
           IS_DEFAULT_BRANCH_PUSH: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
@@ -207,11 +296,25 @@ jobs:
           if [[ "$IS_DEFAULT_BRANCH_PUSH" == "true" || "$IS_SAME_REPO_PR" == "true" ]]; then push=true; fi
           # Commit time, not wall-clock time: the same commit yields the same timestamps.
           epoch="$(git log -1 --format=%ct)"
+          # The final stage's base (lint guarantees it is a digest-pinned platform image).
+          # Recorded on the app image so the inherited base.* labels of the platform image
+          # don't describe the wrong thing.
+          final_from="$(awk 'toupper($1) == "FROM" { for (i = 2; i <= NF; i++) if ($i !~ /^--/) { img = $i; break } } END { print img }' "$DOCKERFILE")"
+          base_name="" base_digest=""
+          if [[ "$final_from" == *@sha256:* ]]; then base_name="${final_from%@*}" base_digest="${final_from##*@}"; fi
+          # GHCR reads source/description of a multi-arch image from the index annotations,
+          # and a single-platform build has no index, so annotate the right level.
+          level=manifest
+          if [[ "$PLATFORMS" == *,* ]]; then level=index; fi
           {
             echo "image=$image"
             echo "push=$push"
             echo "epoch=$epoch"
             echo "created=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)"
+            echo "name=$name"
+            echo "base-name=$base_name"
+            echo "base-digest=$base_digest"
+            echo "annotation-level=$level"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Buildx
@@ -227,6 +330,8 @@ jobs:
 
       # Tests already passed in the test job (this job needs it), so the Dockerfile skips them.
       # The sha- tag is for humans and registry retention; everything downstream uses the digest.
+      # Labels: the platform base images carry their own source/title/base.*, which app images
+      # inherit, so the golden path stamps the app's own values on every build.
       # Buildx's own provenance/SBOM are off: supply-chain attestations are added by the
       # platform with Sigstore in a later version, signed by this workflow's identity.
       - name: Build (and push) image
@@ -242,8 +347,18 @@ jobs:
           push: ${{ steps.meta.outputs.push == 'true' }}
           tags: ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
           labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.title=${{ steps.meta.outputs.name }}
+            org.opencontainers.image.description=
+            org.opencontainers.image.version=
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+            org.opencontainers.image.base.name=${{ steps.meta.outputs.base-name }}
+            org.opencontainers.image.base.digest=${{ steps.meta.outputs.base-digest }}
+          annotations: |
+            ${{ steps.meta.outputs.annotation-level }}:org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            ${{ steps.meta.outputs.annotation-level }}:org.opencontainers.image.revision=${{ github.sha }}
+            ${{ steps.meta.outputs.annotation-level }}:org.opencontainers.image.created=${{ steps.meta.outputs.created }}
           provenance: false
           sbom: false
           cache-from: type=gha,scope=${{ steps.meta.outputs.image }}
