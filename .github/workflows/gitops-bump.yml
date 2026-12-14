@@ -83,18 +83,29 @@ jobs:
       REPO: ${{ github.repository }}
       OWNER: ${{ github.repository_owner }}
     steps:
-      # Refuse to deploy anything the golden path did not build and sign, even from here.
+      # Refuse to deploy anything the golden path did not build and sign from exactly the commit
+      # now on the default branch. With build-once that build ran in the merge queue
+      # (ref refs/heads/gh-readonly-queue/<branch>/...), which main was fast-forwarded to.
       - name: Verify build provenance
         env:
           GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SHA: ${{ github.sha }}
         run: |
-          gh attestation verify "oci://$IMAGE_REF" \
+          ref="$(gh attestation verify "oci://$IMAGE_REF" \
             --owner "$OWNER" \
             --signer-workflow patricks-org/platform-pipelines/.github/workflows/java-service.yml \
             --predicate-type https://slsa.dev/provenance/v1 \
-            --source-ref "refs/heads/$DEFAULT_BRANCH" \
-            --format json --jq '.[0].verificationResult.signature.certificate | {subjectAlternativeName, sourceRepositoryRef, sourceRepositoryDigest}'
+            --source-digest "$SHA" \
+            --format json --jq '.[0].verificationResult.statement.predicate.buildDefinition.externalParameters.workflow.ref')"
+          echo "Built from $SHA at $ref"
+          case "$ref" in
+            "refs/heads/$DEFAULT_BRANCH"|"refs/heads/gh-readonly-queue/$DEFAULT_BRANCH/"*) ;;
+            *)
+              echo "::error title=Not a default-branch build::$IMAGE_REF was built at $ref, not on $DEFAULT_BRANCH or its merge queue."
+              exit 1
+              ;;
+          esac
 
       - name: Mint gitops token
         id: token

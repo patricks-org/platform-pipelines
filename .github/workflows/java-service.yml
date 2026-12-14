@@ -43,16 +43,16 @@ on:
     outputs:
       image:
         description: Fully qualified image name, without tag or digest.
-        value: ${{ jobs.build.outputs.image }}
+        value: ${{ jobs.build.outputs.image || jobs.promote.outputs.image }}
       digest:
         description: Image index digest (sha256:...). Empty when the image was not pushed.
-        value: ${{ jobs.build.outputs.digest }}
+        value: ${{ jobs.build.outputs.digest || jobs.promote.outputs.digest }}
       image-ref:
         description: image@digest, the only form later stages may deploy. Empty when not pushed.
-        value: ${{ jobs.build.outputs.image-ref }}
+        value: ${{ jobs.build.outputs.image-ref || jobs.promote.outputs.image-ref }}
       pushed:
-        description: "'true' when the image was pushed to the registry."
-        value: ${{ jobs.build.outputs.pushed }}
+        description: "'true' when the image is in the registry (pushed by this run, or by the merge queue run of this commit and promoted)."
+        value: ${{ jobs.build.outputs.pushed || jobs.promote.outputs.pushed }}
 
 # Called workflows can only narrow the caller's token; every job asks for what it needs.
 permissions: {}
@@ -79,8 +79,11 @@ jobs:
   # Decides what this event needs, so every later job just reads a boolean:
   #   pull_request  verify when code changed (docs-only PRs skip straight to a green gate);
   #                 same-repo PRs also build, push (tag pr-<n>-<head sha>, for previews) and sign
-  #   merge_group   always verify and build, never push (the queue proves main stays green)
-  #   push to the default branch: verify, build, push (tag sha-<commit>), sign
+  #   merge_group   (queue into the default branch) verify, build, push (tag sha-<commit>), sign.
+  #                 GitHub fast-forwards main to exactly this commit, so this is the release build.
+  #   push to the default branch: promote the merge queue's image of this commit (verify its
+  #                 provenance names this exact commit); no rebuild. Fallback when there is none
+  #                 (merged around the queue): verify, build, push, sign here, with a warning.
   # Anything else (other branches, dispatch) verifies and builds without pushing.
   plan:
     name: plan
@@ -93,6 +96,9 @@ jobs:
       image: ${{ steps.plan.outputs.image }}
       push: ${{ steps.plan.outputs.push }}
       tag: ${{ steps.plan.outputs.tag }}
+      promote: ${{ steps.plan.outputs.promote }}
+      image-name: ${{ steps.plan.outputs.image-name }}
+      name: ${{ steps.plan.outputs.name }}
     steps:
       - name: Plan
         id: plan
@@ -107,8 +113,16 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          MG_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          INPUT_IMAGE_NAME: ${{ inputs.image-name }}
+          OWNER: ${{ github.repository_owner }}
         run: |
-          verify=true image=true push=false tag="sha-$SHA"
+          verify=true image=true push=false promote=false tag="sha-$SHA"
+          name="${INPUT_IMAGE_NAME:-${REPO#*/}}"
+          image_name="ghcr.io/${OWNER,,}/${name,,}"   # GHCR requires lowercase
+          if [[ "${name,,}" != "${REPO#*/}" ]]; then
+            echo "::warning title=Image name differs from the repository::Admission policy only admits ghcr.io/<owner>/<name> built from github.com/<owner>/<name>, so $image_name built from $REPO will be refused at deploy time. Drop the image-name input."
+          fi
           case "$EVENT" in
             pull_request)
               tag="pr-$PR_NUMBER-$PR_HEAD"
@@ -123,22 +137,35 @@ jobs:
                 echo "::notice title=Docs-only change::Only documentation changed, so lint, test and the image build are skipped. The gate still reports success."
               fi
               ;;
-            merge_group) ;;
+            merge_group)
+              if [[ "$MG_BASE_REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then push=true; fi
+              ;;
             push)
-              if [[ "$REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then push=true; fi
+              if [[ "$REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
+                if docker buildx imagetools inspect "$image_name:$tag" > /dev/null 2>&1; then
+                  verify=false image=false promote=true
+                  echo "::notice title=Promoting the merge queue build::$image_name:$tag was built, tested and signed by this commit's merge_group run; main promotes its digest instead of rebuilding."
+                else
+                  push=true
+                  echo "::warning title=No merge queue build for this commit::$image_name:$tag doesn't exist (merged around the queue?), so main builds, pushes and signs it now. Merge through the queue to build once."
+                fi
+              fi
               ;;
           esac
           {
             echo "verify=$verify"
             echo "image=$image"
             echo "push=$push"
+            echo "promote=$promote"
             echo "tag=$tag"
+            echo "name=$name"
+            echo "image-name=$image_name"
           } | tee -a "$GITHUB_OUTPUT"
           {
             echo "### Plan ($EVENT)"
-            echo "| verify | image | push + sign | tag |"
-            echo "|---|---|---|---|"
-            echo "| $verify | $image | $push | \`$tag\` |"
+            echo "| verify | build | push + sign | promote | tag |"
+            echo "|---|---|---|---|---|"
+            echo "| $verify | $image | $push | $promote | \`$tag\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
 
@@ -478,15 +505,12 @@ jobs:
       - name: Image metadata
         id: meta
         env:
-          INPUT_IMAGE_NAME: ${{ inputs.image-name }}
           DOCKERFILE: ${{ inputs.dockerfile }}
           PLATFORMS: ${{ inputs.platforms }}
-          REPO: ${{ github.repository }}
-          OWNER: ${{ github.repository_owner }}
           PUSH: ${{ needs.plan.outputs.push }}
+          name: ${{ needs.plan.outputs.name }}
+          image: ${{ needs.plan.outputs.image-name }}
         run: |
-          name="${INPUT_IMAGE_NAME:-${REPO#*/}}"
-          image="ghcr.io/${OWNER,,}/${name,,}"   # GHCR requires lowercase
           push="$PUSH"
           # Commit time, not wall-clock time: the same commit yields the same timestamps.
           epoch="$(git log -1 --format=%ct)"
@@ -580,6 +604,50 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # Build once: on the default branch, the image this exact commit's merge_group run built and
+  # signed is the release. Verify that its provenance names this commit and the golden path,
+  # then hand its digest on (gitops-bump deploys it). Nothing is rebuilt.
+  promote:
+    name: promote queue build
+    needs: plan
+    if: needs.plan.outputs.promote == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.resolve.outputs.image }}
+      digest: ${{ steps.resolve.outputs.digest }}
+      image-ref: ${{ steps.resolve.outputs.image-ref }}
+      pushed: ${{ steps.resolve.outputs.pushed }}
+    steps:
+      - name: Resolve and verify the merge queue image
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.plan.outputs.image-name }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          SHA: ${{ github.sha }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          digest="$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)"
+          # The tag is mutable and only a hint; the signed provenance is the proof.
+          ref="$(gh attestation verify "oci://$IMAGE@$digest" --bundle-from-oci --owner "$OWNER" \
+            --signer-workflow patricks-org/platform-pipelines/.github/workflows/java-service.yml \
+            --source-digest "$SHA" --predicate-type https://slsa.dev/provenance/v1 \
+            --format json --jq '.[0].verificationResult.statement.predicate.buildDefinition.externalParameters.workflow.ref')"
+          echo "Provenance: built from $SHA at $ref"
+          {
+            echo "image=$IMAGE"
+            echo "digest=$digest"
+            echo "image-ref=$IMAGE@$digest"
+            echo "pushed=true"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Promoted the merge queue build (no rebuild)"
+            echo "\`$IMAGE@$digest\` built from \`$SHA\` (\`$ref\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # Signing lives in its own job so the job that runs the consumer's Dockerfile never holds an
   # OIDC token. Every signature and attestation here gets the Fulcio certificate of this
   # reusable workflow (job_workflow_ref), not the consumer's: that is what lets admission
@@ -663,7 +731,7 @@ jobs:
   # it are skipped (docs-only PR) or fail; skipped is fine, failure or cancelled is not.
   gate:
     name: gate
-    needs: [plan, lint, test, build, attest]
+    needs: [plan, lint, test, build, attest, promote]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
