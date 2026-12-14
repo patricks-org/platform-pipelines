@@ -99,6 +99,7 @@ jobs:
       promote: ${{ steps.plan.outputs.promote }}
       image-name: ${{ steps.plan.outputs.image-name }}
       name: ${{ steps.plan.outputs.name }}
+      modules: ${{ steps.modules.outputs.modules }}
     steps:
       - name: Plan
         id: plan
@@ -130,6 +131,8 @@ jobs:
               # The compare API lists at most 300 files; past that, assume code changed.
               files="$(gh api "repos/$REPO/compare/$PR_BASE...$PR_HEAD" --jq '.files[].filename')"
               count="$(grep -c . <<< "$files" || true)"
+              # For the affected-modules step; absent (= test everything) past the API's cap.
+              if (( count < 300 )); then printf '%s\n' "$files" > "$RUNNER_TEMP/changed-files.txt"; fi
               code="$(grep -Ev '(\.md$|^docs/|^LICENSE)' <<< "$files" | head -20 || true)"
               echo "Changed files: $count"
               if (( count < 300 )) && [[ -z "$code" ]]; then
@@ -168,6 +171,86 @@ jobs:
             echo "| $verify | $image | $push | $promote | \`$tag\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # Only the build files are needed to know the module graph.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.plan.outputs.verify == 'true'
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            pom.xml
+            **/pom.xml
+          sparse-checkout-cone-mode: false
+
+      # The affected set: Maven modules (from the root pom's <modules>) whose files changed, plus
+      # every module that depends on one of them, transitively. Anything outside a module that
+      # isn't docs (root pom, wrapper, mise.toml, Dockerfile, workflows) means "all": the plan
+      # fails open towards testing more. A single-module repo is one entry, ".". Only PRs are
+      # narrowed; the merge queue and main always test every module.
+      - name: Affected modules
+        id: modules
+        if: steps.plan.outputs.verify == 'true'
+        env:
+          CHANGED: ${{ runner.temp }}/changed-files.txt
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+          import xml.etree.ElementTree as ET
+          NS = {"m": "http://maven.apache.org/POM/4.0.0"}
+          DOCS = re.compile(r"(\.md$|^docs/|^LICENSE)")
+
+          def text(el, path):
+              found = el.find(path, NS)
+              return found.text.strip() if found is not None and found.text else ""
+
+          root = ET.parse("pom.xml").getroot()
+          modules = [m.text.strip() for m in root.findall("m:modules/m:module", NS)]
+          reason = ""
+          if not modules:
+              affected, reason = ["."], "single-module build"
+          else:
+              artifact = {}
+              depends_on = {}
+              for m in modules:
+                  pom = ET.parse(f"{m}/pom.xml").getroot()
+                  artifact[text(pom, "m:artifactId")] = m
+                  depends_on[m] = [text(d, "m:artifactId") for d in pom.findall("m:dependencies/m:dependency", NS)]
+              dependents = {m: set() for m in modules}
+              for m, deps in depends_on.items():
+                  for a in deps:
+                      if a in artifact:
+                          dependents[artifact[a]].add(m)
+
+              changed_path = pathlib.Path(os.environ["CHANGED"])
+              if not changed_path.exists():
+                  hit, reason = set(modules), f"{os.environ.get('GITHUB_EVENT_NAME')}: every module"
+              else:
+                  hit = set()
+                  for f in filter(None, changed_path.read_text().splitlines()):
+                      if DOCS.search(f):
+                          continue
+                      owner = max((m for m in modules if f.startswith(m.rstrip("/") + "/")), key=len, default=None)
+                      if owner is None:
+                          hit, reason = set(modules), f"{f} is outside every module: every module"
+                          break
+                      hit.add(owner)
+                  if not reason and not hit:
+                      hit, reason = set(modules), "no module changed: every module"
+                  if not reason:
+                      changed_modules = sorted(hit)
+                      queue = list(hit)
+                      while queue:
+                          for d in dependents[queue.pop()]:
+                              if d not in hit:
+                                  hit.add(d)
+                                  queue.append(d)
+                      reason = f"changed {changed_modules}, plus dependents"
+              affected = [m for m in modules if m in hit] or modules
+          print(f"Affected modules: {affected} ({reason})")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"modules={json.dumps(affected)}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"\n**Test matrix:** {', '.join(f'`{m}`' for m in affected)} ({reason})\n")
+          PY
 
   lint:
     name: lint
@@ -337,8 +420,13 @@ jobs:
       # same choice, with Maven's own retries.
       - name: Resolve dependencies (Central, then mirror)
         run: |
+          # Multi-module: dependency:resolve resolves each module's tree first, including sibling
+          # modules that aren't built yet, and fails. go-offline skips reactor modules.
+          goals="dependency:resolve dependency:resolve-plugins"
+          if grep -q '<modules>' pom.xml; then goals="dependency:go-offline -DexcludeReactor=true"; fi
           set +e
-          ./mvnw -B -ntp dependency:resolve dependency:resolve-plugins 2>&1 | tee "$RUNNER_TEMP/resolve.log"
+          # shellcheck disable=SC2086  # $goals is a word list on purpose
+          ./mvnw -B -ntp $goals 2>&1 | tee "$RUNNER_TEMP/resolve.log"
           rc=${PIPESTATUS[0]}
           set -e
           (( rc == 0 )) && exit 0
@@ -353,7 +441,8 @@ jobs:
           export MAVEN_ARGS="-gs $settings"
           echo "MAVEN_ARGS=$MAVEN_ARGS" >> "$GITHUB_ENV"
           # -U: ignore failures Central left cached in the local repository.
-          ./mvnw -B -ntp -U dependency:resolve dependency:resolve-plugins
+          # shellcheck disable=SC2086
+          ./mvnw -B -ntp -U $goals
 
       - name: Java formatting (Spotless)
         id: spotless
@@ -382,10 +471,15 @@ jobs:
           DOCKERFILE: ${{ inputs.dockerfile }}
         run: docker run --rm -i "$HADOLINT_IMAGE" hadolint --format tty - < "$DOCKERFILE"
 
+  # One job per affected module (the plan's matrix); a single-module repo gets one job.
   test:
-    name: test
+    name: test (${{ matrix.module }})
     needs: plan
     if: needs.plan.outputs.verify == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ${{ fromJSON(needs.plan.outputs.modules) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -448,8 +542,13 @@ jobs:
       # same choice, with Maven's own retries.
       - name: Resolve dependencies (Central, then mirror)
         run: |
+          # Multi-module: dependency:resolve resolves each module's tree first, including sibling
+          # modules that aren't built yet, and fails. go-offline skips reactor modules.
+          goals="dependency:resolve dependency:resolve-plugins"
+          if grep -q '<modules>' pom.xml; then goals="dependency:go-offline -DexcludeReactor=true"; fi
           set +e
-          ./mvnw -B -ntp dependency:resolve dependency:resolve-plugins 2>&1 | tee "$RUNNER_TEMP/resolve.log"
+          # shellcheck disable=SC2086  # $goals is a word list on purpose
+          ./mvnw -B -ntp $goals 2>&1 | tee "$RUNNER_TEMP/resolve.log"
           rc=${PIPESTATUS[0]}
           set -e
           (( rc == 0 )) && exit 0
@@ -464,16 +563,29 @@ jobs:
           export MAVEN_ARGS="-gs $settings"
           echo "MAVEN_ARGS=$MAVEN_ARGS" >> "$GITHUB_ENV"
           # -U: ignore failures Central left cached in the local repository.
-          ./mvnw -B -ntp -U dependency:resolve dependency:resolve-plugins
+          # shellcheck disable=SC2086
+          ./mvnw -B -ntp -U $goals
 
+      # -am builds (and tests) the modules this one depends on, from source: never from a
+      # cached snapshot of a sibling module.
       - name: Test (mvn verify)
-        run: ./mvnw -B -ntp verify
+        id: test
+        env:
+          MODULE: ${{ matrix.module }}
+        run: |
+          slug="${MODULE//\//-}"
+          echo "slug=${slug/#./root}" >> "$GITHUB_OUTPUT"
+          if [[ "$MODULE" == "." ]]; then
+            ./mvnw -B -ntp verify
+          else
+            ./mvnw -B -ntp -pl "$MODULE" -am verify
+          fi
 
       - name: Upload test reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-reports
+          name: test-reports-${{ steps.test.outputs.slug || strategy.job-index }}
           path: |
             **/target/surefire-reports/
             **/target/failsafe-reports/
