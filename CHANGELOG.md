@@ -2,6 +2,10 @@
 
 All notable changes to the golden-path workflows. Versions follow [VERSIONING.md](VERSIONING.md).
 
+## v1.0.1 (2026-12-14)
+
+- Deprecation: every run warns that v1 gets security fixes only until 2027-03-14 and links the v2 migration (VERSIONING.md).
+
 ## v1.0.0 (2026-12-14)
 
 First release of `java-service.yml`.

@@ -75,6 +75,15 @@ jobs:
     permissions:
       contents: read
     steps:
+      # v1 is deprecated (VERSIONING.md): security fixes until 2027-03-14, then no more fixes.
+      - name: Deprecation notice
+        run: |
+          echo "::warning title=Golden path v1 is deprecated::v1 gets security fixes only until 2027-03-14. Move to @v2: add 'id-token: write' and 'attestations: write' to permissions, add the merge_group trigger, require 'golden-path / gate'. See https://github.com/patricks-org/platform-pipelines/blob/main/CHANGELOG.md#v200-2026-12-14"
+          {
+            echo "> [!WARNING]"
+            echo "> **Golden path v1 is deprecated.** Security fixes end **2027-03-14**. Migrate to \`@v2\` ([CHANGELOG](https://github.com/patricks-org/platform-pipelines/blob/main/CHANGELOG.md#v200-2026-12-14)): images get signed, SBOM and provenance, which the clusters will require."
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
