@@ -1,12 +1,18 @@
-# Golden path for Java services: lint + test on the runner, then build the image once,
-# multi-arch, and push it to GHCR by digest.
+# Golden path for Java services: plan what this event needs, lint + test on the runner, build
+# the image once (multi-arch) and push it to GHCR by digest, then sign it and attach SBOM and
+# SLSA build provenance attestations under this workflow's identity. One `gate` job is the
+# only check a repo needs to require.
 #
 # Consumers call it at the moving major tag (see VERSIONING.md):
 #
-#   permissions: { contents: read, packages: write }
+#   on: { pull_request: {}, merge_group: {}, push: { branches: [main] } }
+#   permissions: { contents: read, packages: write, id-token: write, attestations: write }
 #   jobs:
 #     golden-path:
-#       uses: patricks-org/platform-pipelines/.github/workflows/java-service.yml@v1
+#       uses: patricks-org/platform-pipelines/.github/workflows/java-service.yml@v2
+#
+# Signer identity (what admission policy pins):
+#   https://github.com/patricks-org/platform-pipelines/.github/workflows/java-service.yml@refs/tags/v2
 #
 # Contract with the consumer repo: Maven wrapper (./mvnw), mise.toml pinning the JDK,
 # spotless-maven-plugin configured, and a Dockerfile built only on platform base images
@@ -66,10 +72,79 @@ env:
   PLATFORM_IMAGES_DOCS: https://github.com/patricks-org/platform-images#using-them
   # Google's mirror of Maven Central, used when Central refuses the wrapper's Maven download.
   MAVEN_CENTRAL_MIRROR: https://maven-central.storage-download.googleapis.com/maven2
+  COSIGN_VERSION: v3.1.6
 
 jobs:
+  # Decides what this event needs, so every later job just reads a boolean:
+  #   pull_request  verify when code changed (docs-only PRs skip straight to a green gate);
+  #                 same-repo PRs also build, push (tag pr-<n>-<head sha>, for previews) and sign
+  #   merge_group   always verify and build, never push (the queue proves main stays green)
+  #   push to the default branch: verify, build, push (tag sha-<commit>), sign
+  # Anything else (other branches, dispatch) verifies and builds without pushing.
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      verify: ${{ steps.plan.outputs.verify }}
+      image: ${{ steps.plan.outputs.image }}
+      push: ${{ steps.plan.outputs.push }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          verify=true image=true push=false tag="sha-$SHA"
+          case "$EVENT" in
+            pull_request)
+              tag="pr-$PR_NUMBER-$PR_HEAD"
+              if [[ "$PR_HEAD_REPO" == "$REPO" ]]; then push=true; fi
+              # The compare API lists at most 300 files; past that, assume code changed.
+              files="$(gh api "repos/$REPO/compare/$PR_BASE...$PR_HEAD" --jq '.files[].filename')"
+              count="$(grep -c . <<< "$files" || true)"
+              code="$(grep -Ev '(\.md$|^docs/|^LICENSE)' <<< "$files" | head -20 || true)"
+              echo "Changed files: $count"
+              if (( count < 300 )) && [[ -z "$code" ]]; then
+                verify=false image=false push=false
+                echo "::notice title=Docs-only change::Only documentation changed, so lint, test and the image build are skipped. The gate still reports success."
+              fi
+              ;;
+            merge_group) ;;
+            push)
+              if [[ "$REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then push=true; fi
+              ;;
+          esac
+          {
+            echo "verify=$verify"
+            echo "image=$image"
+            echo "push=$push"
+            echo "tag=$tag"
+          } | tee -a "$GITHUB_OUTPUT"
+          {
+            echo "### Plan ($EVENT)"
+            echo "| verify | image | push + sign | tag |"
+            echo "|---|---|---|---|"
+            echo "| $verify | $image | $push | \`$tag\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
   lint:
     name: lint
+    needs: plan
+    if: needs.plan.outputs.verify == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -274,6 +349,8 @@ jobs:
 
   test:
     name: test
+    needs: plan
+    if: needs.plan.outputs.verify == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -370,7 +447,8 @@ jobs:
 
   build:
     name: build image
-    needs: [lint, test]
+    needs: [plan, lint, test]
+    if: needs.plan.outputs.image == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -386,10 +464,10 @@ jobs:
         with:
           persist-credentials: false
 
-      # Push policy is the platform's call, not the consumer's: the default branch and
-      # same-repo PRs push (PR digests feed preview environments); fork PRs only build,
-      # since their token cannot write packages anyway.
-      - name: Image metadata and push decision
+      # Push policy is the platform's call, not the consumer's (decided in plan): the default
+      # branch and same-repo PRs push (PR digests feed preview environments); fork PRs and the
+      # merge queue only build.
+      - name: Image metadata
         id: meta
         env:
           INPUT_IMAGE_NAME: ${{ inputs.image-name }}
@@ -397,13 +475,11 @@ jobs:
           PLATFORMS: ${{ inputs.platforms }}
           REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
-          IS_DEFAULT_BRANCH_PUSH: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-          IS_SAME_REPO_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+          PUSH: ${{ needs.plan.outputs.push }}
         run: |
           name="${INPUT_IMAGE_NAME:-${REPO#*/}}"
           image="ghcr.io/${OWNER,,}/${name,,}"   # GHCR requires lowercase
-          push=false
-          if [[ "$IS_DEFAULT_BRANCH_PUSH" == "true" || "$IS_SAME_REPO_PR" == "true" ]]; then push=true; fi
+          push="$PUSH"
           # Commit time, not wall-clock time: the same commit yields the same timestamps.
           epoch="$(git log -1 --format=%ct)"
           # The final stage's base (lint guarantees it is a digest-pinned platform image).
@@ -439,11 +515,12 @@ jobs:
           password: ${{ github.token }}
 
       # Tests already passed in the test job (this job needs it), so the Dockerfile skips them.
-      # The sha- tag is for humans and registry retention; everything downstream uses the digest.
+      # The tag (sha-<commit>, or pr-<n>-<head sha> for previews) is for humans, retention and
+      # the preview generator; everything downstream resolves and pins the digest.
       # Labels: the platform base images carry their own source/title/base.*, which app images
       # inherit, so the golden path stamps the app's own values on every build.
-      # Buildx's own provenance/SBOM are off: supply-chain attestations are added by the
-      # platform with Sigstore in a later version, signed by this workflow's identity.
+      # Buildx's own provenance/SBOM are off: the attest job adds Sigstore-signed ones under
+      # this workflow's identity, which is what admission policy verifies.
       - name: Build (and push) image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -455,7 +532,7 @@ jobs:
           platforms: ${{ inputs.platforms }}
           build-args: SKIP_TESTS=true
           push: ${{ steps.meta.outputs.push == 'true' }}
-          tags: ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
+          tags: ${{ steps.meta.outputs.image }}:${{ needs.plan.outputs.tag }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.title=${{ steps.meta.outputs.name }}
@@ -494,3 +571,104 @@ jobs:
               echo "Deploy by digest only: \`$IMAGE@$DIGEST\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Signing lives in its own job so the job that runs the consumer's Dockerfile never holds an
+  # OIDC token. Every signature and attestation here gets the Fulcio certificate of this
+  # reusable workflow (job_workflow_ref), not the consumer's: that is what lets admission
+  # policy say "only images built by the golden path may run".
+  attest:
+    name: sign and attest
+    needs: build
+    if: needs.build.outputs.pushed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write       # push signature/attestation referrers next to the image
+      id-token: write       # Fulcio certificate via GitHub OIDC (keyless)
+      attestations: write   # GitHub attestations API
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+      DIGEST: ${{ needs.build.outputs.digest }}
+      IMAGE_REF: ${{ needs.build.outputs.image-ref }}
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      # cosign 3 writes a Sigstore bundle as an OCI referrer of the image (no .sig tag).
+      - name: Sign image (cosign keyless)
+        run: cosign sign --yes "$IMAGE_REF"
+
+      - name: Generate SBOM (syft, SPDX)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ needs.build.outputs.image-ref }}
+          format: spdx-json
+          output-file: ${{ runner.temp }}/sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.build.outputs.image }}
+          subject-digest: ${{ needs.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.build.outputs.image }}
+          subject-digest: ${{ needs.build.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/sbom.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Summary
+        run: |
+          {
+            echo "### Signed and attested"
+            echo "\`$IMAGE_REF\`"
+            echo
+            echo "Verify:"
+            echo '```sh'
+            echo "cosign verify $IMAGE_REF \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com \\"
+            echo "  --certificate-identity-regexp '^https://github.com/patricks-org/platform-pipelines/\\.github/workflows/java-service\\.yml@refs/tags/v[0-9]+$'"
+            echo "gh attestation verify oci://$IMAGE_REF --owner ${GITHUB_REPOSITORY_OWNER} \\"
+            echo "  --signer-workflow patricks-org/platform-pipelines/.github/workflows/java-service.yml"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The only check a repo needs to require. `if: always()` so it reports even when jobs before
+  # it are skipped (docs-only PR) or fail; skipped is fine, failure or cancelled is not.
+  gate:
+    name: gate
+    needs: [plan, lint, test, build, attest]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: All required jobs passed or were skipped by the plan
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key)\t\(.value.result)"' <<< "$NEEDS" | column -t
+          bad="$(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key' <<< "$NEEDS")"
+          if [[ "$(jq -r '.plan.result' <<< "$NEEDS")" != "success" ]]; then bad="plan $bad"; fi
+          if [[ -n "${bad// /}" ]]; then
+            echo "::error title=Golden path failed::These jobs did not pass: $(xargs <<< "$bad"). Open the failed job for its own error annotation."
+            exit 1
+          fi
