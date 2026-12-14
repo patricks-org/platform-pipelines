@@ -28,8 +28,8 @@ Adding an optional input or a new output, tightening something internal, or bump
 ## Release procedure
 
 1. Merge to `main` with `self-test` green and an entry in [CHANGELOG.md](CHANGELOG.md).
-2. Tag the immutable release: `git tag -s v1.2.0 -m "v1.2.0"` and push it.
-3. Move the major: `git tag -f v1 v1.2.0^{}` then `git push -f origin v1`.
+2. Tag the immutable release: `git tag -a v1.2.0 -m "v1.2.0"` and push it. Tags are annotated, not signed (signing is deferred; revisit with M3).
+3. Move the major: `git tag -fa v1 -m "v1 -> v1.2.0" v1.2.0^{}` then `git push -f origin v1`. Tag rulesets let only org admins create or move `v*` tags; `v*.*.*` tags can never be moved or deleted.
 4. Rollback means moving `v1` back to the previous `v1.x.y`. No consumer change is needed.
 
 ## Deprecation
