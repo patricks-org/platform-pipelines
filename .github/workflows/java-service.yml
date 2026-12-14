@@ -1,0 +1,271 @@
+# Golden path for Java services: lint + test on the runner, then build the image once,
+# multi-arch, and push it to GHCR by digest.
+#
+# Consumers call it at the moving major tag (see VERSIONING.md):
+#
+#   permissions: { contents: read, packages: write }
+#   jobs:
+#     golden-path:
+#       uses: patricks-org/platform-pipelines/.github/workflows/java-service.yml@v1
+#
+# Contract with the consumer repo: Maven wrapper (./mvnw), mise.toml pinning the JDK,
+# spotless-maven-plugin configured, and a Dockerfile that accepts ARG SKIP_TESTS.
+#
+# Every action is pinned by full commit SHA; the comment is the release it came from.
+name: java-service
+
+on:
+  workflow_call:
+    inputs:
+      image-name:
+        description: Image name under ghcr.io/<owner>/. Defaults to the repository name.
+        type: string
+        default: ""
+      dockerfile:
+        description: Path to the Dockerfile, relative to the repository root.
+        type: string
+        default: Dockerfile
+      context:
+        description: Docker build context, relative to the repository root.
+        type: string
+        default: "."
+      platforms:
+        description: Comma-separated target platforms for the image.
+        type: string
+        default: linux/amd64,linux/arm64
+    outputs:
+      image:
+        description: Fully qualified image name, without tag or digest.
+        value: ${{ jobs.build.outputs.image }}
+      digest:
+        description: Image index digest (sha256:...). Empty when the image was not pushed.
+        value: ${{ jobs.build.outputs.digest }}
+      image-ref:
+        description: image@digest, the only form later stages may deploy. Empty when not pushed.
+        value: ${{ jobs.build.outputs.image-ref }}
+      pushed:
+        description: "'true' when the image was pushed to the registry."
+        value: ${{ jobs.build.outputs.pushed }}
+
+# Called workflows can only narrow the caller's token; every job asks for what it needs.
+permissions: {}
+
+# Newer commits on the same PR/branch supersede older runs. Prefixed so the group can never
+# collide with a caller-level concurrency group (same name in caller and callee deadlocks).
+concurrency:
+  group: golden-path-java-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  MISE_VERSION: 2026.12.7
+  HADOLINT_IMAGE: hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check golden-path contract
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          missing=0
+          for f in mvnw mise.toml "$DOCKERFILE"; do
+            if [[ ! -f "$f" ]]; then
+              echo "::error file=$f::Golden path expects '$f' in the repository root. See https://github.com/patricks-org/platform-pipelines#consumer-contract"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Install toolchain from mise.toml
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+
+      # Monthly rollover: restore-keys falls back to an older ~/.m2, so stale artifacts from
+      # past pom versions pile up in each new entry. Maven can't prune them (no usage tracking),
+      # so the month in the key bounds the cache's lifetime: one clean download per month.
+      - name: Cache month
+        id: cache-month
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Maven repository
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-
+
+      - name: Java formatting (Spotless)
+        id: spotless
+        run: ./mvnw -B -ntp spotless:check
+
+      - name: Explain formatting failure
+        if: failure() && steps.spotless.outcome == 'failure'
+        run: |
+          echo "::error title=Formatting check failed::Run './mvnw spotless:apply' locally and commit the result."
+          {
+            echo "### Formatting check failed"
+            echo "Run \`./mvnw spotless:apply\` locally, then commit the changes."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Dockerfile lint (hadolint)
+        if: ${{ !cancelled() }}
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: docker run --rm -i "$HADOLINT_IMAGE" hadolint --format tty - < "$DOCKERFILE"
+
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain from mise.toml
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+
+      # Monthly rollover: restore-keys falls back to an older ~/.m2, so stale artifacts from
+      # past pom versions pile up in each new entry. Maven can't prune them (no usage tracking),
+      # so the month in the key bounds the cache's lifetime: one clean download per month.
+      - name: Cache month
+        id: cache-month
+        run: echo "month=$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Maven repository
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-${{ hashFiles('**/pom.xml', '.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: maven-${{ runner.os }}-${{ steps.cache-month.outputs.month }}-
+
+      - name: Test (mvn verify)
+        run: ./mvnw -B -ntp verify
+
+      - name: Upload test reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: |
+            **/target/surefire-reports/
+            **/target/failsafe-reports/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  build:
+    name: build image
+    needs: [lint, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      pushed: ${{ steps.meta.outputs.push }}
+      digest: ${{ steps.meta.outputs.push == 'true' && steps.build.outputs.digest || '' }}
+      image-ref: ${{ steps.meta.outputs.push == 'true' && format('{0}@{1}', steps.meta.outputs.image, steps.build.outputs.digest) || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Push policy is the platform's call, not the consumer's: the default branch and
+      # same-repo PRs push (PR digests feed preview environments); fork PRs only build,
+      # since their token cannot write packages anyway.
+      - name: Image metadata and push decision
+        id: meta
+        env:
+          INPUT_IMAGE_NAME: ${{ inputs.image-name }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          IS_DEFAULT_BRANCH_PUSH: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          IS_SAME_REPO_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          name="${INPUT_IMAGE_NAME:-${REPO#*/}}"
+          image="ghcr.io/${OWNER,,}/${name,,}"   # GHCR requires lowercase
+          push=false
+          if [[ "$IS_DEFAULT_BRANCH_PUSH" == "true" || "$IS_SAME_REPO_PR" == "true" ]]; then push=true; fi
+          # Commit time, not wall-clock time: the same commit yields the same timestamps.
+          epoch="$(git log -1 --format=%ct)"
+          {
+            echo "image=$image"
+            echo "push=$push"
+            echo "epoch=$epoch"
+            echo "created=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: steps.meta.outputs.push == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Tests already passed in the test job (this job needs it), so the Dockerfile skips them.
+      # The sha- tag is for humans and registry retention; everything downstream uses the digest.
+      # Buildx's own provenance/SBOM are off: supply-chain attestations are added by the
+      # platform with Sigstore in a later version, signed by this workflow's identity.
+      - name: Build (and push) image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.meta.outputs.epoch }}
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          platforms: ${{ inputs.platforms }}
+          build-args: SKIP_TESTS=true
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.created }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=${{ steps.meta.outputs.image }}
+          cache-to: type=gha,mode=max,scope=${{ steps.meta.outputs.image }}
+
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PUSHED: ${{ steps.meta.outputs.push }}
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          {
+            echo "### Image"
+            echo "| | |"
+            echo "|---|---|"
+            echo "| image | \`$IMAGE\` |"
+            echo "| digest | \`$DIGEST\` |"
+            echo "| platforms | $PLATFORMS |"
+            echo "| pushed | $PUSHED |"
+            if [[ "$PUSHED" == "true" ]]; then
+              echo
+              echo "Deploy by digest only: \`$IMAGE@$DIGEST\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
