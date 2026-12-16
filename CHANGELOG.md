@@ -2,6 +2,10 @@
 
 All notable changes to the golden-path workflows. Versions follow [VERSIONING.md](VERSIONING.md).
 
+## v2.2.2 (2026-12-16)
+
+- Fix for v2.2.1: the caller must pass `GITOPS_APP_PRIVATE_KEY: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}` under `secrets:`. A reusable workflow job that sets `environment` gets the environment's value only for secrets its caller passed; an unpassed one is silently empty, and v2.2.1's docs said not to pass it. The secret still resolves only inside the main-only environment. The error now names both causes.
+
 ## v2.2.1 (2026-12-16)
 
 - **gitops-bump reads the App key from an environment.** The `bump` job runs in the caller's `gitops-bump` environment (input `credentials-environment`), and the key is that environment's secret `GITOPS_APP_PRIVATE_KEY`. Restrict the environment to the default branch, and branch workflows can no longer read the key.
