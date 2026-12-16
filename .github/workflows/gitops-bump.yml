@@ -10,12 +10,12 @@
 #     with:
 #       image-ref: ${{ needs.golden-path.outputs.image-ref }}
 #       client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
-#     secrets:
-#       private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
 #
 # GITHUB_TOKEN can't write to another repository, so the write goes through a GitHub App
-# installed only on the gitops repo (contents + pull requests). Its private key is the lab's
-# one stored secret (pipeline-lab ADR 0012). Each run mints a one-hour installation token.
+# installed only on the gitops repo (contents + pull requests). Each run mints a one-hour
+# installation token. The App's private key is the lab's one stored secret (ADR 0013), kept
+# as the secret GITOPS_APP_PRIVATE_KEY of the app repo's `gitops-bump` environment, which
+# only the default branch may use (ADR 0020). Branch workflows can't read it.
 name: gitops-bump
 
 on:
@@ -41,14 +41,21 @@ on:
         description: Name of the gitops repo, in the same organization.
         type: string
         default: gitops
+      credentials-environment:
+        description: Environment holding the App key (secret GITOPS_APP_PRIVATE_KEY). Restrict it to the default branch.
+        type: string
+        default: gitops-bump
       merge:
         description: Auto-merge the bump PR once the gitops repo's required checks pass (continuous deployment to this environment).
         type: boolean
         default: true
     secrets:
+      GITOPS_APP_PRIVATE_KEY:
+        description: Not passed by callers. Declared so the environment's secret of this name resolves here.
+        required: false
       private-key:
-        description: Private key of that GitHub App.
-        required: true
+        description: Deprecated since v2.2.1 (any branch of the caller could read it); use the environment.
+        required: false
     outputs:
       pr-url:
         description: URL of the bump PR (empty when nothing changed).
@@ -70,6 +77,8 @@ jobs:
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # The key lives in this environment, which only the default branch may enter.
+    environment: ${{ inputs.credentials-environment }}
     permissions:
       contents: read
       attestations: read
@@ -107,12 +116,26 @@ jobs:
               ;;
           esac
 
+      - name: Check the App key
+        env:
+          FROM_ENVIRONMENT: ${{ secrets.GITOPS_APP_PRIVATE_KEY != '' }}
+          FROM_CALLER: ${{ secrets.private-key != '' }}
+          CREDS_ENV: ${{ inputs.credentials-environment }}
+        run: |
+          if [[ "$FROM_ENVIRONMENT" == "true" ]]; then exit 0; fi
+          if [[ "$FROM_CALLER" == "true" ]]; then
+            echo "::warning title=Deprecated: App key passed as a secret::Passing 'private-key' lets any branch of $REPO read the gitops App key. Move it to the secret GITOPS_APP_PRIVATE_KEY of the '$CREDS_ENV' environment (default branch only) and stop passing it. Support ends in v3."
+            exit 0
+          fi
+          echo "::error title=No gitops App key::Environment '$CREDS_ENV' in $REPO has no secret GITOPS_APP_PRIVATE_KEY. Create the environment, restrict its deployment branches to the default branch, and add the key: gh secret set GITOPS_APP_PRIVATE_KEY --env $CREDS_ENV -R $REPO < key.pem"
+          exit 1
+
       - name: Mint gitops token
         id: token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ inputs.client-id }}
-          private-key: ${{ secrets.private-key }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY || secrets.private-key }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ inputs.gitops-repo }}
           permission-contents: write

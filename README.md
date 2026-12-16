@@ -34,9 +34,9 @@ jobs:
     with:
       image-ref: ${{ needs.golden-path.outputs.image-ref }}
       client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
-    secrets:
-      private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
 ```
+
+**The gitops App key goes in an environment, never in repo or caller secrets.** Create the `gitops-bump` environment, restrict its deployment branches to `main`, and add the key as its secret `GITOPS_APP_PRIVATE_KEY`. The `bump` job enters that environment, so only `main` runs can read the key.
 
 `permissions` must grant at least what the golden path's jobs request. A called workflow can only narrow the caller's token, never widen it, so a missing permission fails the run at startup ("nested job is requesting ..."). `id-token: write` is only used by the `sign and attest` job.
 
