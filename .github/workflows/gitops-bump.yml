@@ -10,12 +10,16 @@
 #     with:
 #       image-ref: ${{ needs.golden-path.outputs.image-ref }}
 #       client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
+#     secrets:
+#       GITOPS_APP_PRIVATE_KEY: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
 #
 # GITHUB_TOKEN can't write to another repository, so the write goes through a GitHub App
 # installed only on the gitops repo (contents + pull requests). Each run mints a one-hour
 # installation token. The App's private key is the lab's one stored secret (ADR 0013), kept
 # as the secret GITOPS_APP_PRIVATE_KEY of the app repo's `gitops-bump` environment, which
-# only the default branch may use (ADR 0020). Branch workflows can't read it.
+# only the default branch may use (ADR 0020). Branch workflows can't read it. The caller still
+# passes the secret by name: in a reusable workflow, a job that sets `environment` gets the
+# environment's value only for secrets the caller passed (unpassed ones are silently empty).
 name: gitops-bump
 
 on:
@@ -51,7 +55,7 @@ on:
         default: true
     secrets:
       GITOPS_APP_PRIVATE_KEY:
-        description: Not passed by callers. Declared so the environment's secret of this name resolves here.
+        description: Pass it by name (it exists only in the gitops-bump environment); the bump job resolves the environment's value.
         required: false
       private-key:
         description: Deprecated since v2.2.1 (any branch of the caller could read it); use the environment.
@@ -127,7 +131,7 @@ jobs:
             echo "::warning title=Deprecated: App key passed as a secret::Passing 'private-key' lets any branch of $REPO read the gitops App key. Move it to the secret GITOPS_APP_PRIVATE_KEY of the '$CREDS_ENV' environment (default branch only) and stop passing it. Support ends in v3."
             exit 0
           fi
-          echo "::error title=No gitops App key::Environment '$CREDS_ENV' in $REPO has no secret GITOPS_APP_PRIVATE_KEY. Create the environment, restrict its deployment branches to the default branch, and add the key: gh secret set GITOPS_APP_PRIVATE_KEY --env $CREDS_ENV -R $REPO < key.pem"
+          echo "::error title=No gitops App key::GITOPS_APP_PRIVATE_KEY is empty. Check both: (1) the caller passes it by name under 'secrets:' (GITOPS_APP_PRIVATE_KEY: \${{ secrets.GITOPS_APP_PRIVATE_KEY }}), because an environment secret that isn't passed resolves to empty; (2) environment '$CREDS_ENV' in $REPO, restricted to the default branch, has it: gh secret set GITOPS_APP_PRIVATE_KEY --env $CREDS_ENV -R $REPO < key.pem"
           exit 1
 
       - name: Mint gitops token
