@@ -2,6 +2,12 @@
 
 All notable changes to the golden-path workflows. Versions follow [VERSIONING.md](VERSIONING.md).
 
+## v2.2.1 (2026-12-16)
+
+- **gitops-bump reads the App key from an environment.** The `bump` job runs in the caller's `gitops-bump` environment (input `credentials-environment`), and the key is that environment's secret `GITOPS_APP_PRIVATE_KEY`. Restrict the environment to the default branch, and branch workflows can no longer read the key.
+- Passing `secrets: private-key` still works but warns, and is deprecated (support ends in v3). To migrate: create the environment, restrict it to the default branch, add the secret there, stop passing `private-key`, and remove the repo from any org-level copy of the key.
+- A missing key fails with the exact `gh secret set` command.
+
 ## v2.2.0 (2026-12-14)
 
 No consumer changes needed.
